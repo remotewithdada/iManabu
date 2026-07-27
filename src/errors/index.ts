@@ -4,6 +4,6 @@ export * from "./AuthorizationError";
 export * from "./ConflictError";
 export * from "./DatabaseError";
 export * from "./NotFoundError";
+export * from "./NotImplementedError";
 export * from "./UnknownError";
 export * from "./ValidationError";
-

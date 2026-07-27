@@ -1,11 +1,13 @@
 export * from "./AnnouncementRepository";
 export * from "./AttendanceRepository";
+export * from "./BalanceLedgerRepository";
+export * from "./ClassSessionRepository";
 export * from "./ConsultationRepository";
 export * from "./EnrollmentRepository";
 export * from "./LessonRepository";
 export * from "./MaterialRepository";
+export * from "./OutboxRepository";
 export * from "./ProgressRepository";
 export * from "./Repository";
 export * from "./StudentRepository";
 export * from "./TeacherRepository";
-

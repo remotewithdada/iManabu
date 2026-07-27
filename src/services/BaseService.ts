@@ -1,7 +1,9 @@
-import { UnknownError } from "../errors";
-/** Shared TODO mechanism for architecture-only service skeletons. */
+import { NotImplementedError } from "../errors";
+
+/** Shared implementation boundary for contract-only domain services. */
 export abstract class BaseService {
+  /** Raises the standard error used until a future task implements an operation. */
   protected pending(operation: string): never {
-    throw new UnknownError(`TODO: implement ${operation} in a future portal task`);
+    throw new NotImplementedError(operation);
   }
 }
