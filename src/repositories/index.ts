@@ -11,3 +11,4 @@ export * from "./ProgressRepository";
 export * from "./Repository";
 export * from "./StudentRepository";
 export * from "./TeacherRepository";
+export * from "./memory";

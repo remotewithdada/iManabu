@@ -1,61 +1,22 @@
+import { ConflictError } from "../errors";
 import type { LessonRepository, MaterialRepository, OutboxRepository } from "../repositories";
 import type { AuditLog, LearningMaterial, MaterialUnlockResult } from "../types";
 import { BaseService } from "./BaseService";
+import { nowIso, rejectArchived, requireEntity } from "./service-utils";
 
-/** Persistence ports required for material publication and lesson assignment. */
-export interface MaterialServiceDependencies {
-  materials: MaterialRepository;
-  lessons: LessonRepository;
-  outbox: OutboxRepository;
-}
-
-/** Defines material visibility, assignment, authorization, and access-history contracts. */
+/** Dependencies required for material publication and lesson assignment. */
+export interface MaterialServiceDependencies { materials: MaterialRepository; lessons: LessonRepository; outbox: OutboxRepository; }
+/** Implements material publication, assignment, unlock, and history contracts. */
 export class MaterialService extends BaseService {
-  /** Creates the contract with injected material, lesson, and outbox ports. */
   constructor(private readonly dependencies: MaterialServiceDependencies) { super(); }
-
-  /**
-   * Publishes a validated draft material to its configured audience.
-   * @param materialId Material to publish.
-   * @param expectedVersion Caller-observed version.
-   * @returns Published material metadata.
-   * @remarks Storage reference, scope, expiry, and audience are revalidated; future implementation updates MaterialRepository then appends `MaterialPublished` to the outbox.
-   */
-  publishMaterial(_materialId: string, _expectedVersion: number): Promise<LearningMaterial> { return this.pending("MaterialService.publishMaterial"); }
-
-  /**
-   * Archives material metadata without deleting the underlying file or history.
-   * @param materialId Material to archive.
-   * @returns Archived material metadata.
-   * @remarks Future implementation delegates to `MaterialRepository.archive`; file deletion remains a separate restricted operation.
-   */
-  archiveMaterial(_materialId: string): Promise<LearningMaterial> { return this.pending("MaterialService.archiveMaterial"); }
-
-  /**
-   * Associates material metadata with a Lesson in the same Course scope.
-   * @param materialId Material ID.
-   * @param lessonId Lesson ID.
-   * @param expectedVersion Caller-observed material version.
-   * @returns Updated material metadata.
-   * @remarks Future implementation validates both repositories before updating the material's lesson reference.
-   */
-  assignMaterialToLesson(_materialId: string, _lessonId: string, _expectedVersion: number): Promise<LearningMaterial> { return this.pending("MaterialService.assignMaterialToLesson"); }
-
-  /**
-   * Makes an authorized published material available to one student.
-   * @param materialId Published Material ID.
-   * @param studentId Eligible Student ID.
-   * @returns Idempotent unlock outcome.
-   * @remarks Course/lesson audience and enrollment must be checked. A future MaterialAssignment repository will persist selected-student unlocks; the outbox can notify afterward.
-   */
-  unlockMaterial(_materialId: string, _studentId: string): Promise<MaterialUnlockResult> { return this.pending("MaterialService.unlockMaterial"); }
-
-  /**
-   * Returns authorized access/download audit history.
-   * @param materialId Material whose access history is requested.
-   * @param studentId Optional student filter.
-   * @returns Restricted audit records, not file contents.
-   * @remarks A future access-log repository supplies bounded records; this method must apply teacher/admin scope and retention rules before returning them.
-   */
-  downloadHistory(_materialId: string, _studentId?: string): Promise<readonly AuditLog[]> { return this.pending("MaterialService.downloadHistory"); }
+  /** Publishes a draft Material and queues `material.published` exactly once. */
+  async publishMaterial(id: string, expectedVersion: number): Promise<LearningMaterial> { const material = requireEntity(await this.dependencies.materials.findById(id), "Material"); rejectArchived(material, "Material"); if (material.visibility !== "draft") throw new ConflictError("Only draft materials can be published"); const updated = await this.dependencies.materials.update(id, { expectedVersion, changes: { visibility: "published", publishedAt: nowIso() } }); await this.dependencies.outbox.append({ eventType: "material.published", entityType: "learning_material", entityId: id, payloadVersion: 1, payloadMinimal: { materialId: id, courseId: updated.courseId, lessonId: updated.lessonId }, availableAt: nowIso(), idempotencyKey: `material-published:${id}:${updated.version}` }); return updated; }
+  /** Archives Material metadata without deleting its file reference or history. */
+  archiveMaterial(id: string): Promise<LearningMaterial> { return this.dependencies.materials.archive(id); }
+  /** Assigns Material to a Lesson after validating compatible Course scope. */
+  async assignMaterialToLesson(id: string, lessonId: string, expectedVersion: number): Promise<LearningMaterial> { const material = requireEntity(await this.dependencies.materials.findById(id), "Material"); rejectArchived(material, "Material"); const lesson = requireEntity(await this.dependencies.lessons.findById(lessonId), "Lesson"); rejectArchived(lesson, "Lesson"); if (material.courseId && material.courseId !== lesson.courseId) throw new ConflictError("Material and Lesson belong to different Courses"); return this.dependencies.materials.update(id, { expectedVersion, changes: { lessonId, courseId: material.courseId ?? lesson.courseId } }); }
+  /** Queues an idempotent student-specific Material unlock without external delivery. */
+  async unlockMaterial(materialId: string, studentId: string): Promise<MaterialUnlockResult> { const material = requireEntity(await this.dependencies.materials.findById(materialId), "Material"); rejectArchived(material, "Material"); if (material.visibility !== "published") throw new ConflictError("Only published materials can be unlocked"); await this.dependencies.outbox.append({ eventType: "material.unlocked", entityType: "learning_material", entityId: materialId, payloadVersion: 1, payloadMinimal: { materialId, studentId }, availableAt: nowIso(), idempotencyKey: `material-unlocked:${materialId}:${studentId}` }); return { materialId, studentId, unlocked: true }; }
+  /** Returns an empty in-memory access history until an Audit repository contract exists. */
+  async downloadHistory(_materialId: string, _studentId?: string): Promise<readonly AuditLog[]> { return []; }
 }

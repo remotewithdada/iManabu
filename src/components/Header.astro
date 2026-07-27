@@ -34,15 +34,15 @@ const navItems = [
 </header>
 <script>
   const header = document.querySelector('[data-header]');
-  const toggle = document.querySelector('[data-menu-toggle]');
+  const toggle = document.querySelector<HTMLButtonElement>('[data-menu-toggle]');
   const nav = document.querySelector('[data-nav]');
   const backdrop = document.querySelector('[data-menu-backdrop]');
-  const closeButton = document.querySelector('[data-menu-close]');
+  const closeButton = document.querySelector<HTMLButtonElement>('[data-menu-close]');
   let lockedScrollPosition = 0;
 
   const updateHeader = () => header?.classList.toggle('is-scrolled', window.scrollY > 16);
 
-  const setMenuOpen = (open, restoreFocus = true) => {
+  const setMenuOpen = (open: boolean, restoreFocus = true) => {
     toggle?.setAttribute('aria-expanded', String(open));
     header?.classList.toggle('is-menu-open', open);
     nav?.classList.toggle('is-open', open);

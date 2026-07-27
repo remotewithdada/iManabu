@@ -1,94 +1,89 @@
-import type { AttendanceRepository, BalanceLedgerRepository, ClassSessionRepository, OutboxRepository } from "../repositories";
+import { ConflictError, ValidationError } from "../errors";
+import type { UnitOfWork } from "../lib";
+import type { AttendanceRepository, BalanceLedgerRepository, ClassSessionRepository, EnrollmentRepository, OutboxRepository } from "../repositories";
 import type { Attendance, AttendanceRate, AttendanceSummary } from "../types";
 import { BaseService } from "./BaseService";
+import { nowIso, rejectArchived, requireEntity } from "./service-utils";
 
 /** One attendance decision in a bulk operation. */
-export interface BulkAttendanceItem {
-  enrollmentId: string;
-  status: Attendance["status"];
-  notes?: string;
-}
-
+export interface BulkAttendanceItem { enrollmentId: string; status: Attendance["status"]; notes?: string; }
 /** Persistence ports required for attendance rules and future charge reconciliation. */
-export interface AttendanceServiceDependencies {
-  attendance: AttendanceRepository;
-  sessions: ClassSessionRepository;
-  balanceLedger: BalanceLedgerRepository;
-  outbox: OutboxRepository;
-}
+export interface AttendanceServiceDependencies { attendance: AttendanceRepository; sessions: ClassSessionRepository; enrollments: EnrollmentRepository; balanceLedger: BalanceLedgerRepository; outbox: OutboxRepository; unitOfWork: UnitOfWork; }
 
-/** Defines official attendance, finalization, correction, and reporting contracts. */
+/** Implements official attendance, finalization, correction, and reporting rules. */
 export class AttendanceService extends BaseService {
-  /** Creates the contract with replaceable persistence dependencies. */
   constructor(private readonly dependencies: AttendanceServiceDependencies) { super(); }
 
-  /**
-   * Marks one eligible enrollment present for a session.
-   * @param sessionId Class Session ID.
-   * @param enrollmentId Eligible Enrollment ID.
-   * @returns The upserted Attendance record.
-   * @remarks Repeating a Lesson still creates Attendance for the new session; future implementation uses the unique session/enrollment repository lookup and update/create.
-   */
-  markPresent(_sessionId: string, _enrollmentId: string): Promise<Attendance> { return this.pending("AttendanceService.markPresent"); }
+  /** Marks an eligible student present, upserting the unique session/enrollment record. */
+  markPresent(sessionId: string, enrollmentId: string): Promise<Attendance> { return this.mark(sessionId, enrollmentId, "present"); }
+  /** Marks an eligible student absent without making the record chargeable. */
+  markAbsent(sessionId: string, enrollmentId: string): Promise<Attendance> { return this.mark(sessionId, enrollmentId, "absent"); }
+  /** Marks an eligible student excused and excluded from the default rate denominator. */
+  markExcused(sessionId: string, enrollmentId: string): Promise<Attendance> { return this.mark(sessionId, enrollmentId, "excused"); }
 
-  /**
-   * Marks one eligible enrollment absent.
-   * @param sessionId Class Session ID.
-   * @param enrollmentId Eligible Enrollment ID.
-   * @returns The upserted Attendance record.
-   * @remarks Absence is not chargeable under the Portal v1 completion rule; future implementation persists through `AttendanceRepository`.
-   */
-  markAbsent(_sessionId: string, _enrollmentId: string): Promise<Attendance> { return this.pending("AttendanceService.markAbsent"); }
+  /** Validates and applies an entire roster atomically; duplicate enrollments are rejected. */
+  async bulkAttendance(sessionId: string, items: readonly BulkAttendanceItem[]): Promise<AttendanceSummary> {
+    if (new Set(items.map((item) => item.enrollmentId)).size !== items.length) throw new ValidationError("Bulk attendance contains duplicate enrollments");
+    this.dependencies.unitOfWork.begin();
+    try {
+      for (const item of items) await this.mark(sessionId, item.enrollmentId, item.status, item.notes);
+      const result = this.summarize(sessionId, await this.dependencies.attendance.findBySessionId(sessionId));
+      this.dependencies.unitOfWork.commit(); return result;
+    } catch (error) { this.dependencies.unitOfWork.rollback(); throw error; }
+  }
 
-  /**
-   * Marks one eligible enrollment excused.
-   * @param sessionId Class Session ID.
-   * @param enrollmentId Eligible Enrollment ID.
-   * @returns The upserted Attendance record.
-   * @remarks Excused records remain in history and are excluded from the default attendance-rate denominator.
-   */
-  markExcused(_sessionId: string, _enrollmentId: string): Promise<Attendance> { return this.pending("AttendanceService.markExcused"); }
+  /** Finalizes every resolved roster record and locks attendance on a non-archived session. */
+  async confirmAttendance(sessionId: string, confirmedBy: string): Promise<AttendanceSummary> {
+    const session = requireEntity(await this.dependencies.sessions.findById(sessionId), "Session"); rejectArchived(session, "Session");
+    const records = await this.dependencies.attendance.findBySessionId(sessionId);
+    if (records.length === 0 || records.some((item) => item.status === "expected")) throw new ConflictError("All expected attendance must be resolved before confirmation");
+    this.dependencies.unitOfWork.begin();
+    try {
+      const timestamp = nowIso(); const finalized: Attendance[] = [];
+      for (const record of records) finalized.push(await this.dependencies.attendance.update(record.attendanceId, { expectedVersion: record.version, changes: { confirmedAt: timestamp, confirmedBy, chargeDecision: record.status === "present" ? "charge" : "no_charge" } }));
+      await this.dependencies.sessions.update(sessionId, { expectedVersion: session.version, changes: { attendanceLockedAt: timestamp } });
+      await this.dependencies.outbox.append({ eventType: "attendance.confirmed", entityType: "class_session", entityId: sessionId, payloadVersion: 1, payloadMinimal: { sessionId, confirmedBy, attendanceIds: finalized.map((item) => item.attendanceId) }, availableAt: timestamp, idempotencyKey: `attendance-confirmed:${sessionId}:${session.version}` });
+      this.dependencies.unitOfWork.commit(); return this.summarize(sessionId, finalized, true);
+    } catch (error) { this.dependencies.unitOfWork.rollback(); throw error; }
+  }
 
-  /**
-   * Applies a validated attendance roster as one logical operation.
-   * @param sessionId Class Session ID.
-   * @param items Enrollment decisions; duplicate enrollment IDs are invalid.
-   * @returns A current session Attendance summary.
-   * @remarks The full batch is validated before writes; future implementation uses repository upserts and avoids partial success unless explicitly introduced later.
-   */
-  bulkAttendance(_sessionId: string, _items: readonly BulkAttendanceItem[]): Promise<AttendanceSummary> { return this.pending("AttendanceService.bulkAttendance"); }
+  /** Reopens finalized attendance only while the owning session is not archived. */
+  async reopenAttendance(sessionId: string, reason: string): Promise<AttendanceSummary> {
+    if (!reason.trim()) throw new ValidationError("A reopen reason is required");
+    const session = requireEntity(await this.dependencies.sessions.findById(sessionId), "Session"); rejectArchived(session, "Session");
+    const records = await this.dependencies.attendance.findBySessionId(sessionId);
+    this.dependencies.unitOfWork.begin();
+    try {
+      const reopened: Attendance[] = [];
+      for (const record of records) reopened.push(await this.dependencies.attendance.update(record.attendanceId, { expectedVersion: record.version, changes: { confirmedAt: null, confirmedBy: null, chargeDecision: "pending", notes: record.notes ? `${record.notes}\nReopened: ${reason}` : `Reopened: ${reason}` } }));
+      await this.dependencies.sessions.update(sessionId, { expectedVersion: session.version, changes: { attendanceLockedAt: null } });
+      this.dependencies.unitOfWork.commit(); return this.summarize(sessionId, reopened, false);
+    } catch (error) { this.dependencies.unitOfWork.rollback(); throw error; }
+  }
 
-  /**
-   * Finalizes official attendance for a non-archived session.
-   * @param sessionId Session whose roster is confirmed.
-   * @param confirmedBy Teacher/administrator actor ID.
-   * @returns Finalized attendance counts and records.
-   * @remarks All expected decisions must be resolved; future implementation locks attendance, updates records, and appends `AttendanceConfirmed` to the outbox. Credit deduction remains coordinated by session completion.
-   */
-  confirmAttendance(_sessionId: string, _confirmedBy: string): Promise<AttendanceSummary> { return this.pending("AttendanceService.confirmAttendance"); }
+  /** Returns official attendance history for one student. */
+  getAttendanceHistory(studentId: string): Promise<readonly Attendance[]> { return this.dependencies.attendance.findByStudentId(studentId); }
 
-  /**
-   * Reopens confirmed attendance for an audited correction.
-   * @param sessionId Session to reopen.
-   * @param reason Required correction reason.
-   * @returns The reopened roster summary.
-   * @remarks Teachers may reopen only before archive; archived sessions are read-only. Future implementation checks the session, unlocks attendance, and later reconciles any ledger reversal.
-   */
-  reopenAttendance(_sessionId: string, _reason: string): Promise<AttendanceSummary> { return this.pending("AttendanceService.reopenAttendance"); }
+  /** Calculates present/late over present/late/absent/no-show; excused and cancelled are excluded. */
+  async calculateAttendanceRate(studentId: string): Promise<AttendanceRate> {
+    const records = await this.dependencies.attendance.findByStudentId(studentId);
+    const attended = records.filter((item) => item.status === "present" || item.status === "late").length;
+    const eligible = records.filter((item) => ["present", "late", "absent", "no_show"].includes(item.status)).length;
+    return { attended, eligible, percentage: eligible === 0 ? 0 : (attended / eligible) * 100 };
+  }
 
-  /**
-   * Returns a student's official attendance history.
-   * @param studentId Student ID.
-   * @returns Chronological Attendance records.
-   * @remarks Future implementation delegates to the bounded student query on `AttendanceRepository`.
-   */
-  getAttendanceHistory(_studentId: string): Promise<readonly Attendance[]> { return this.pending("AttendanceService.getAttendanceHistory"); }
+  private async mark(sessionId: string, enrollmentId: string, status: Attendance["status"], notes?: string): Promise<Attendance> {
+    const session = requireEntity(await this.dependencies.sessions.findById(sessionId), "Session"); rejectArchived(session, "Session");
+    if (session.status === "completed" || session.status === "archived" || session.cancelledAt) throw new ConflictError("Attendance cannot be marked for a terminal session");
+    const enrollment = requireEntity(await this.dependencies.enrollments.findById(enrollmentId), "Enrollment"); rejectArchived(enrollment, "Enrollment");
+    if (enrollment.courseId !== session.courseId || enrollment.status !== "active") throw new ConflictError("Enrollment is not eligible for this session");
+    const existing = await this.dependencies.attendance.findBySessionAndEnrollment(sessionId, enrollmentId);
+    if (existing) return this.dependencies.attendance.update(existing.attendanceId, { expectedVersion: existing.version, changes: { status, notes: notes ?? existing.notes, source: "teacher", chargeDecision: "pending" } });
+    return this.dependencies.attendance.create({ sessionId, enrollmentId, studentId: enrollment.studentId, status, joinedAt: null, leftAt: null, minutesAttended: null, source: "teacher", confirmedBy: null, confirmedAt: null, chargeDecision: "pending", notes: notes ?? null, correctionOfAttendanceId: null });
+  }
 
-  /**
-   * Calculates attendance rate from official history.
-   * @param studentId Student ID.
-   * @returns Attended count, eligible count, and percentage.
-   * @remarks Present and late count as attended; expected, excused, and cancelled are excluded from the denominator. Future implementation reads official history and performs a pure calculation.
-   */
-  calculateAttendanceRate(_studentId: string): Promise<AttendanceRate> { return this.pending("AttendanceService.calculateAttendanceRate"); }
+  private summarize(sessionId: string, records: readonly Attendance[], finalized = records.every((item) => item.confirmedAt !== null)): AttendanceSummary {
+    const count = (status: Attendance["status"]) => records.filter((item) => item.status === status).length;
+    return { sessionId, total: records.length, expected: count("expected"), present: count("present"), late: count("late"), absent: count("absent"), excused: count("excused"), noShow: count("no_show"), cancelled: count("cancelled"), finalized, records };
+  }
 }

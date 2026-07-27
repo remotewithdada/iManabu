@@ -1,87 +1,39 @@
+import { ConflictError } from "../errors";
 import type { BalanceLedgerRepository, EnrollmentRepository, OutboxRepository } from "../repositories";
 import type { Enrollment, EnrollmentSummary } from "../types";
 import { BaseService } from "./BaseService";
+import { nowIso, rejectArchived, requireCredits, requireEntity } from "./service-utils";
 
 /** Information required for an idempotent class-credit ledger event. */
-export interface CreditOperationInput {
-  credits: number;
-  reason: string;
-  sourceType: string;
-  sourceId: string;
-  requestId: string;
-}
-
+export interface CreditOperationInput { credits: number; reason: string; sourceType: string; sourceId: string; requestId: string; }
 /** Persistence ports required for enrollment lifecycle and ledger operations. */
-export interface EnrollmentServiceDependencies {
-  enrollments: EnrollmentRepository;
-  balanceLedger: BalanceLedgerRepository;
-  outbox: OutboxRepository;
-}
+export interface EnrollmentServiceDependencies { enrollments: EnrollmentRepository; balanceLedger: BalanceLedgerRepository; outbox: OutboxRepository; }
 
-/** Defines enrollment lifecycle and append-only class-credit business contracts. */
+/** Implements enrollment lifecycle and append-only class-credit rules. */
 export class EnrollmentService extends BaseService {
-  /** Creates the contract with injected enrollment, ledger, and outbox ports. */
   constructor(private readonly dependencies: EnrollmentServiceDependencies) { super(); }
+  /** Adds purchased credits as one idempotent positive ledger event. */
+  purchasePackage(enrollmentId: string, input: CreditOperationInput): Promise<EnrollmentSummary> { return this.applyCredit(enrollmentId, input, "purchase", 1); }
+  /** Deducts credits once for a unique source and rejects insufficient balance. */
+  deductCredit(enrollmentId: string, input: CreditOperationInput): Promise<EnrollmentSummary> { return this.applyCredit(enrollmentId, input, "attendance_charge", -1); }
+  /** Restores credits through a positive refund event without editing history. */
+  refundCredit(enrollmentId: string, input: CreditOperationInput): Promise<EnrollmentSummary> { return this.applyCredit(enrollmentId, input, "refund", 1); }
+  /** Adds discretionary credits as an audited manual adjustment. */
+  addBonusCredit(enrollmentId: string, input: CreditOperationInput): Promise<EnrollmentSummary> { return this.applyCredit(enrollmentId, input, "manual_adjustment", 1); }
+  /** Pauses an active enrollment without changing ledger-derived balance. */
+  async freezeEnrollment(id: string, expectedVersion: number): Promise<Enrollment> { const item = requireEntity(await this.dependencies.enrollments.findById(id), "Enrollment"); rejectArchived(item, "Enrollment"); if (item.status !== "active") throw new ConflictError("Only active enrollments can be frozen"); return this.dependencies.enrollments.update(id, { expectedVersion, changes: { status: "paused" } }); }
+  /** Reactivates a paused enrollment; terminal states remain terminal. */
+  async reactivateEnrollment(id: string, expectedVersion: number): Promise<Enrollment> { const item = requireEntity(await this.dependencies.enrollments.findById(id), "Enrollment"); rejectArchived(item, "Enrollment"); if (item.status !== "paused") throw new ConflictError("Only paused enrollments can be reactivated"); return this.dependencies.enrollments.update(id, { expectedVersion, changes: { status: "active" } }); }
+  /** Derives remaining credits from initial credits plus every ledger delta. */
+  async getRemainingCredits(id: string): Promise<EnrollmentSummary> { const enrollment = requireEntity(await this.dependencies.enrollments.findById(id), "Enrollment"); const ledger = await this.dependencies.balanceLedger.findByEnrollmentId(id); const ledgerDelta = ledger.reduce((sum, item) => sum + item.deltaClasses, 0); return { enrollmentId: id, studentId: enrollment.studentId, status: enrollment.status, initialCredits: enrollment.initialClassCredits, ledgerDelta, remainingCredits: enrollment.initialClassCredits + ledgerDelta }; }
 
-  /**
-   * Adds purchased class credits to an enrollment ledger.
-   * @param enrollmentId Enrollment receiving credits.
-   * @param input Positive credit count, reason, source, and idempotency request ID.
-   * @returns Ledger-derived enrollment summary.
-   * @remarks Credits must be positive and currency/payment handling is outside this contract; future implementation appends one `purchase` event and recalculates from the complete ledger.
-   */
-  purchasePackage(_enrollmentId: string, _input: CreditOperationInput): Promise<EnrollmentSummary> { return this.pending("EnrollmentService.purchasePackage"); }
-
-  /**
-   * Deducts class credit for an eligible business event.
-   * @param enrollmentId Enrollment charged.
-   * @param input Positive credit count and unique source metadata.
-   * @returns Ledger-derived enrollment summary.
-   * @remarks Session completion deducts one credit only for present students; duplicate source/idempotency keys cannot double-charge. Future implementation appends `attendance_charge` to the ledger.
-   */
-  deductCredit(_enrollmentId: string, _input: CreditOperationInput): Promise<EnrollmentSummary> { return this.pending("EnrollmentService.deductCredit"); }
-
-  /**
-   * Restores credits through an explicit refund ledger event.
-   * @param enrollmentId Enrollment receiving the refund.
-   * @param input Positive credit count and traceable source/reason.
-   * @returns Ledger-derived enrollment summary.
-   * @remarks Existing events are never edited; future implementation appends `refund` and emits an outbox event.
-   */
-  refundCredit(_enrollmentId: string, _input: CreditOperationInput): Promise<EnrollmentSummary> { return this.pending("EnrollmentService.refundCredit"); }
-
-  /**
-   * Awards discretionary class credits with an audit reason.
-   * @param enrollmentId Enrollment receiving bonus credits.
-   * @param input Positive credit count and administrative source metadata.
-   * @returns Ledger-derived enrollment summary.
-   * @remarks Future implementation appends `manual_adjustment`; it never mutates a stored remaining-balance field.
-   */
-  addBonusCredit(_enrollmentId: string, _input: CreditOperationInput): Promise<EnrollmentSummary> { return this.pending("EnrollmentService.addBonusCredit"); }
-
-  /**
-   * Pauses an active enrollment without changing its ledger.
-   * @param enrollmentId Enrollment to freeze.
-   * @param expectedVersion Caller-observed version.
-   * @returns Paused Enrollment.
-   * @remarks Future implementation validates active state and updates `EnrollmentRepository`; credits remain derivable and intact.
-   */
-  freezeEnrollment(_enrollmentId: string, _expectedVersion: number): Promise<Enrollment> { return this.pending("EnrollmentService.freezeEnrollment"); }
-
-  /**
-   * Returns a paused enrollment to active service.
-   * @param enrollmentId Enrollment to reactivate.
-   * @param expectedVersion Caller-observed version.
-   * @returns Active Enrollment.
-   * @remarks Cancelled, completed, or archived enrollments cannot be reactivated through this command; future implementation updates the enrollment repository.
-   */
-  reactivateEnrollment(_enrollmentId: string, _expectedVersion: number): Promise<Enrollment> { return this.pending("EnrollmentService.reactivateEnrollment"); }
-
-  /**
-   * Calculates remaining credits from opening credits plus every ledger delta.
-   * @param enrollmentId Enrollment to summarize.
-   * @returns Lifecycle and calculated balance details.
-   * @remarks Future implementation reads the Enrollment and its complete Balance Ledger; no editable balance column is consulted.
-   */
-  getRemainingCredits(_enrollmentId: string): Promise<EnrollmentSummary> { return this.pending("EnrollmentService.getRemainingCredits"); }
+  private async applyCredit(enrollmentId: string, input: CreditOperationInput, kind: "purchase" | "attendance_charge" | "refund" | "manual_adjustment", sign: 1 | -1): Promise<EnrollmentSummary> {
+    requireCredits(input.credits); const enrollment = requireEntity(await this.dependencies.enrollments.findById(enrollmentId), "Enrollment"); rejectArchived(enrollment, "Enrollment");
+    if (enrollment.status !== "active" && kind === "attendance_charge") throw new ConflictError("Only active enrollments can be charged");
+    const existing = await this.dependencies.balanceLedger.findBySource(input.sourceType, input.sourceId); if (existing) return this.getRemainingCredits(enrollmentId);
+    if (sign < 0 && (await this.getRemainingCredits(enrollmentId)).remainingCredits < input.credits) throw new ConflictError("Insufficient class credits");
+    const event = await this.dependencies.balanceLedger.append({ enrollmentId, studentId: enrollment.studentId, deltaClasses: sign * input.credits, eventKind: kind, sourceType: input.sourceType, sourceId: input.sourceId, effectiveAt: nowIso(), reason: input.reason, reversalOfEventId: null, requestId: input.requestId });
+    await this.dependencies.outbox.append({ eventType: sign < 0 ? "credits.deducted" : "credits.adjusted", entityType: "enrollment", entityId: enrollmentId, payloadVersion: 1, payloadMinimal: { balanceEventId: event.balanceEventId, enrollmentId, studentId: enrollment.studentId, credits: input.credits, deltaClasses: event.deltaClasses }, availableAt: nowIso(), idempotencyKey: `ledger:${event.balanceEventId}` });
+    return this.getRemainingCredits(enrollmentId);
+  }
 }
